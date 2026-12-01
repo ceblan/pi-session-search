@@ -7,7 +7,7 @@ import { SessionIndex } from "./session-index";
 import { FtsSessionIndex } from "./fts-index";
 import { readSessionConversation } from "./reader";
 import { resolve } from "node:path";
-import { truncate, pathToSlug, formatRelativeDate } from "./utils";
+import { truncate, pathToSlug } from "./utils";
 import { MEMORY_ID_PATTERN, type OmMemoryFilters } from "./om";
 import { omEmbedderFingerprint } from "./om-embeddings";
 import {
@@ -23,6 +23,10 @@ export default function (pi: ExtensionAPI) {
   let sessionIndex: AnyIndex | null = null;
   let currentConfig: Config | null = null;
   let syncTimer: ReturnType<typeof setInterval> | null = null;
+  // The recent-sessions primer is pasted into the system prompt, so it is
+  // built once per pi session and replayed verbatim on every later turn:
+  // any byte that changes re-bills the whole conversation to the provider.
+  let frozenPrimer: string | undefined;
 
   const SYNC_INTERVAL_MS = 5 * 60 * 1000; // re-sync every 5 minutes
   // Per-process jitter (±25%): every running pi session opens these DBs;
@@ -37,7 +41,11 @@ export default function (pi: ExtensionAPI) {
   // Session primer — inject recent session context before agent starts
   // ------------------------------------------------------------------
 
+  // @lat: [[lat#Primer de sesiones recientes]]
   pi.on("before_agent_start", async (event, ctx) => {
+    if (frozenPrimer) {
+      return { systemPrompt: (event.systemPrompt || "") + frozenPrimer };
+    }
     if (!sessionIndex || sessionIndex.size() === 0) return;
 
     try {
@@ -60,27 +68,32 @@ export default function (pi: ExtensionAPI) {
 
       const lines = sessions.map((s) => {
         const name = s.name || truncate(s.firstUserMessage, 80);
-        const date = s.startedAt.split("T")[0];
-        const rel = formatRelativeDate(s.startedAt);
+        // Absolute UTC "YYYY-MM-DD HH:MM", cut straight out of the ISO
+        // stamp: never ask the clock, or the block drifts every turn.
+        const started = s.startedAt.slice(0, 16).replace("T", " ");
         const displayCwd = s.cwd.replace(process.env.HOME || "", "~").slice(0, 60);
         const msgs = `${s.userMessageCount} user, ${s.assistantMessageCount} assistant`;
         const mode = s.models[0] ? ` Mode: ${s.models[0].split("/").pop()}` : "";
-        return `- **${rel}**: **${name}** (${date}) Project: ${s.projectSlug} | CWD: ${displayCwd} Messages: ${msgs}${mode}`;
+        return `- **${started}**: **${name}** Project: ${s.projectSlug} | CWD: ${displayCwd} Messages: ${msgs}${mode}`;
       });
 
       const primer = `\n\n## Recent Sessions (this project)\n${lines.join("\n")}\n`;
 
-      // Keep it under 500 chars if possible
+      // Keep it under 1500 chars if possible
       const trimmed = primer.length > 1500 ? primer.slice(0, 1500) + "\n" : primer;
 
+      frozenPrimer = trimmed;
       return { systemPrompt: (event.systemPrompt || "") + trimmed };
     } catch {
-      // Don't block on primer failure
+      // Don't block on primer failure; the next turn tries again
       return undefined;
     }
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    // /new, /resume and /reload start a new session: unfreeze the primer so
+    // it is rebuilt against the sessions this one can see.
+    frozenPrimer = undefined;
     try {
       currentConfig = loadConfig();
     } catch (err: any) {

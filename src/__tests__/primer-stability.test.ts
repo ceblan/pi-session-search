@@ -109,6 +109,7 @@ describe("recent-sessions primer", () => {
     rmSync(HOME, { recursive: true, force: true });
   });
 
+  // @lat: [[lat#Primer de sesiones recientes]]
   it("keeps the system prompt byte-identical across turns", async (t) => {
     t.mock.timers.enable({ apis: ["Date"], now: T0 });
     resetFixture();

@@ -51,7 +51,7 @@ En ejecución normal, la extensión arranca un índice (FTS o híbrido), sincron
 3. `load()` del índice (abre DBs y/o carga JSON persistente).
 4. **Sync incremental** inicial en background (`sync()`): descubre archivos con [[src/parser.ts#discoverSessionFiles]], parsea con [[src/parser.ts#parseSession]] y actualiza el índice.
 5. **Sync periódico**: cada ~5 minutos (jitter ±25% por proceso, para evitar que sesiones concurrentes sincronicen en manada) se ejecuta `sync()` para incorporar nuevas sesiones/cambios.
-6. Antes de que arranque el agente (`before_agent_start`): se inyecta un *primer* con sesiones recientes (si el índice ya está listo) usando utilidades como [[src/utils.ts#formatRelativeDate]] y [[src/utils.ts#pathToSlug]].
+6. Antes de que arranque el agente (`before_agent_start`): se inyecta un *primer* con sesiones recientes (si el índice ya está listo) usando utilidades como [[src/utils.ts#pathToSlug]] — ver [[lat#Primer de sesiones recientes]].
 7. Durante la sesión, el agente usa:
    - `session_search` para búsqueda
    - `session_list` para navegación
@@ -106,9 +106,15 @@ Herramientas expuestas al agente para búsqueda y lectura de sesiones histórica
 - `session_list(project?, after?, before?, archived?, limit?)` — lista sesiones filtrando por proyecto (slug o cwd), rango temporal y archivado.
 - `session_read(session, offset?, limit?, include_tools?)` — lee una conversación desde un `.jsonl` o desde un UUID; soporta paginación.
 
-### Inyección automática de contexto (primer)
+## Primer de sesiones recientes
 
-En el hook `before_agent_start`, la extensión compone una lista de sesiones recientes (por proyecto si puede derivarse desde el `cwd`) y la añade al `systemPrompt`. Esto usa `list()` del índice y funciones como [[src/utils.ts#truncate]] y [[src/utils.ts#formatRelativeDate]].
+En el hook `before_agent_start`, la extensión compone una lista de sesiones recientes (por proyecto si puede derivarse desde el `cwd`) y la añade al `systemPrompt`. Esto usa `list()` del índice y [[src/utils.ts#truncate]].
+
+El bloque se escribe una sola vez por sesión pi y se reutiliza tal cual en los turnos siguientes: forma parte del `systemPrompt`, así que cualquier byte que cambie invalida la caché de prompt del proveedor y vuelve a facturar la conversación entera.
+
+- **Fechas absolutas**: cada línea abre con el inicio de la sesión en UTC, `YYYY-MM-DD HH:MM`, recortado directamente del ISO de [[src/parser.ts#parseSession]] (`startedAt`). No se lee el reloj, así que el bloque no cambia entre turnos.
+- **Congelado por sesión**: el primer turno que consigue construir un bloque no vacío lo guarda en `frozenPrimer`; los siguientes lo devuelven idéntico sin volver a consultar el índice. Antes de que el índice esté listo no se inyecta nada y se reintenta en el turno siguiente.
+- **Reset**: `session_start` (`/new`, `/resume`, `/reload`, arranque) borra el bloque congelado para reconstruirlo con las sesiones visibles en la sesión nueva.
 
 ## Modelo de datos: ParsedSession
 
